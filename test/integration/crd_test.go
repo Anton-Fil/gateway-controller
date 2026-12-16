@@ -8,6 +8,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -23,6 +24,13 @@ func validProxySpec() praxisv1alpha1.ProxySpec {
 		Listeners: []praxisv1alpha1.Listener{
 			{Name: "http", Port: 8080},
 		},
+	}
+}
+
+func validCluster(name string) praxisv1alpha1.ProxyCluster {
+	return praxisv1alpha1.ProxyCluster{
+		Name:      name,
+		Endpoints: []praxisv1alpha1.ClusterEndpoint{{Address: "backend:8080"}},
 	}
 }
 
@@ -302,7 +310,144 @@ var _ = Describe("Proxy CRD", func() {
 					}},
 				}}
 			}),
+		Entry("a cluster with an empty name", "cluster-empty-name",
+			func(spec *praxisv1alpha1.ProxySpec) {
+				spec.Clusters = []praxisv1alpha1.ProxyCluster{validCluster("")}
+			}),
+		Entry("a cluster name with invalid characters", "cluster-bad-name",
+			func(spec *praxisv1alpha1.ProxySpec) {
+				spec.Clusters = []praxisv1alpha1.ProxyCluster{validCluster("a.b")}
+			}),
+		Entry("duplicate cluster names", "cluster-duplicate-names",
+			func(spec *praxisv1alpha1.ProxySpec) {
+				spec.Clusters = []praxisv1alpha1.ProxyCluster{validCluster("backend"), validCluster("backend")}
+			}),
+		Entry("a cluster without endpoints", "cluster-no-endpoints",
+			func(spec *praxisv1alpha1.ProxySpec) {
+				spec.Clusters = []praxisv1alpha1.ProxyCluster{{Name: "backend"}}
+			}),
+		Entry("a cluster with an empty endpoint list", "cluster-empty-endpoints",
+			func(spec *praxisv1alpha1.ProxySpec) {
+				c := validCluster("backend")
+				c.Endpoints = []praxisv1alpha1.ClusterEndpoint{}
+				spec.Clusters = []praxisv1alpha1.ProxyCluster{c}
+			}),
+		Entry("duplicate cluster endpoint addresses", "cluster-duplicate-endpoints",
+			func(spec *praxisv1alpha1.ProxySpec) {
+				c := validCluster("backend")
+				c.Endpoints = append(c.Endpoints, c.Endpoints[0])
+				spec.Clusters = []praxisv1alpha1.ProxyCluster{c}
+			}),
+		Entry("a cluster endpoint address without a port", "cluster-endpoint-no-port",
+			func(spec *praxisv1alpha1.ProxySpec) {
+				c := validCluster("backend")
+				c.Endpoints[0].Address = "backend"
+				spec.Clusters = []praxisv1alpha1.ProxyCluster{c}
+			}),
+		Entry("a cluster endpoint weight above the maximum", "cluster-weight-too-high",
+			func(spec *praxisv1alpha1.ProxySpec) {
+				c := validCluster("backend")
+				c.Endpoints[0].Weight = new(int32(1001))
+				spec.Clusters = []praxisv1alpha1.ProxyCluster{c}
+			}),
+		Entry("a zero cluster timeout", "cluster-zero-timeout",
+			func(spec *praxisv1alpha1.ProxySpec) {
+				c := validCluster("backend")
+				c.ReadTimeoutMs = new(int32(0))
+				spec.Clusters = []praxisv1alpha1.ProxyCluster{c}
+			}),
+		Entry("a connection timeout above the total connection timeout", "cluster-connect-over-total",
+			func(spec *praxisv1alpha1.ProxySpec) {
+				c := validCluster("backend")
+				c.ConnectionTimeoutMs = new(int32(2000))
+				c.TotalConnectionTimeoutMs = new(int32(1000))
+				spec.Clusters = []praxisv1alpha1.ProxyCluster{c}
+			}),
+		Entry("a cluster authority setting both value and from", "cluster-authority-both",
+			func(spec *praxisv1alpha1.ProxySpec) {
+				c := validCluster("backend")
+				c.HTTP = &praxisv1alpha1.ClusterHTTP{Authority: &praxisv1alpha1.ClusterAuthority{
+					Value: new("api.example.com"),
+					From:  new(praxisv1alpha1.AuthoritySourceEndpoint),
+				}}
+				spec.Clusters = []praxisv1alpha1.ProxyCluster{c}
+			}),
+		Entry("a cluster authority setting neither value nor from", "cluster-authority-none",
+			func(spec *praxisv1alpha1.ProxySpec) {
+				c := validCluster("backend")
+				c.HTTP = &praxisv1alpha1.ClusterHTTP{Authority: &praxisv1alpha1.ClusterAuthority{}}
+				spec.Clusters = []praxisv1alpha1.ProxyCluster{c}
+			}),
+		Entry("an unknown cluster HTTP version", "cluster-bad-http-version",
+			func(spec *praxisv1alpha1.ProxySpec) {
+				c := validCluster("backend")
+				c.HTTP = &praxisv1alpha1.ClusterHTTP{Version: new(praxisv1alpha1.HTTPVersion("http3"))}
+				spec.Clusters = []praxisv1alpha1.ProxyCluster{c}
+			}),
+		Entry("a non-canonical cluster application protocol", "cluster-bad-app-protocol",
+			func(spec *praxisv1alpha1.ProxySpec) {
+				c := validCluster("backend")
+				c.HTTP = &praxisv1alpha1.ClusterHTTP{ApplicationProtocol: new("OpenAI")}
+				spec.Clusters = []praxisv1alpha1.ProxyCluster{c}
+			}),
+		Entry("a relative cluster base path", "cluster-relative-base-path",
+			func(spec *praxisv1alpha1.ProxySpec) {
+				c := validCluster("backend")
+				c.HTTP = &praxisv1alpha1.ClusterHTTP{BasePath: new("v1")}
+				spec.Clusters = []praxisv1alpha1.ProxyCluster{c}
+			}),
 	)
+
+	// Cluster config is schemaless, so only a read-back proves nested
+	// fields survive pruning; typed fields are read back alongside it.
+	It("persists cluster fields and nested config", func(ctx context.Context) {
+		proxy := &praxisv1alpha1.Proxy{
+			ObjectMeta: metav1.ObjectMeta{
+				GenerateName: "clusters-",
+				Namespace:    "default",
+			},
+			Spec: validProxySpec(),
+		}
+		const config = `{"load_balancer_strategy":{"ring_hash":{"virtual_nodes":5}},"health_check":{"interval_ms":1000}}`
+		cluster := praxisv1alpha1.ProxyCluster{
+			Name: "summarizer",
+			Endpoints: []praxisv1alpha1.ClusterEndpoint{{
+				Address:  "sim:8000",
+				Weight:   new(int32(2)),
+				Metadata: map[string]string{"tier": "a"},
+				Priority: new(int32(1)),
+				Zone:     new("z1"),
+			}},
+			HTTP: &praxisv1alpha1.ClusterHTTP{
+				Authority:           &praxisv1alpha1.ClusterAuthority{From: new(praxisv1alpha1.AuthoritySourceEndpoint)},
+				ApplicationProtocol: new("openai_chat_completions"),
+				InputModalities:     []praxisv1alpha1.InputModality{praxisv1alpha1.InputModalityText},
+				Version:             new(praxisv1alpha1.HTTPVersionH2),
+				BasePath:            new("/v1"),
+			},
+			TLS:                     &praxisv1alpha1.ClusterTLS{},
+			ReadTimeoutMs:           new(int32(300000)),
+			MaxConnections:          new(int32(10)),
+			TrustedPrivateEndpoints: []string{"sim"},
+			Config:                  &runtime.RawExtension{Raw: []byte(config)},
+		}
+		proxy.Spec.Clusters = []praxisv1alpha1.ProxyCluster{cluster}
+		Expect(k8sClient.Create(ctx, proxy)).To(Succeed())
+		DeferCleanup(func(ctx context.Context) error {
+			return client.IgnoreNotFound(k8sClient.Delete(ctx, proxy))
+		})
+
+		got := &praxisv1alpha1.Proxy{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), got)).To(Succeed())
+		Expect(got.Spec.Clusters).To(HaveLen(1))
+		gotCluster := got.Spec.Clusters[0]
+		Expect(gotCluster.Config).NotTo(BeNil())
+		Expect(gotCluster.Config.Raw).To(MatchJSON(config))
+		// An empty tls object enables TLS, so it must survive the round trip.
+		Expect(gotCluster.TLS).NotTo(BeNil())
+		gotCluster.Config, cluster.Config = nil, nil
+		Expect(gotCluster).To(Equal(cluster))
+	})
 
 	// These cover the file-reference projection shape on an inline filter:
 	// exactly one of secretRef/configMapRef, optionally scoped to one key.
