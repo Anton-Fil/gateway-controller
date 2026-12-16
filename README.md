@@ -17,7 +17,10 @@ gateway runtime needs.
   unresolved-reference polling, RBAC and security posture, known limitations.
 - [File dependencies](docs/guides/file-dependencies.md) — Secrets, ConfigMaps
   and ServiceAccount tokens for filters and Policies.
-- [Guides](docs/guides/) — more worked examples, including listener TLS.
+- [Guides](docs/guides/) — worked examples: file dependencies for filters and
+  Policies, and listener TLS certificates and their rotation.
+- [Ollama model routing](docs/guides/ollama-model-routing.md) — route to two
+  CPU-only model backends with API-key authentication and group authorization.
 - [Design docs](docs/design/) — the AI Gateway layer and forward-looking
   proposals.
 
