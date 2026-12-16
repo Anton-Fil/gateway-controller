@@ -137,8 +137,13 @@ kubectl -n file-demo rollout status deployment/file-demo --timeout=120s
 ```
 
 Stop the old port-forward command with Ctrl-C and run it again. Repeat the
-`curl` request: expect HTTP 403. If it still returns HTTP 200, check that the
-replacement Pod loaded the updated attribute file.
+`curl` request: expect HTTP 403.
+
+ConfigMap changes may take time to reach the mounted file. The Policy Engine
+reads this file at startup. If requests still return HTTP 200 after replacing
+the Pod, wait until the replacement Pod's file shows `allow_requests: false`,
+then replace it again. Stop the old port-forward command with Ctrl-C and run
+it again before repeating the `curl` request.
 
 Set `allow_requests` back to `true`, apply the manifest and repeat the Pod
 replacement and port-forward steps to restore HTTP 200.
@@ -280,10 +285,9 @@ mounting setting.
 > mount and the ServiceAccount's permissions remain independent.
 
 Removing a declaration while leaving aliases is accepted and retains their
-expected paths. If the rest of the configuration can publish, the Deployment
-template drops the named projection and starts a normal rollout. If another
-configuration error blocks publication, the previous Deployment can retain the
-projection. Do not rely on declaration removal to stop access.
+expected paths. The controller removes the named projection from its owned
+Deployment template even when unrelated configuration errors block publication.
+Withdrawal read or patch failures are retried.
 
 ## Inline Secret example: upstream client certificates
 

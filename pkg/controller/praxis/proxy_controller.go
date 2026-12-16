@@ -109,7 +109,7 @@ func (r *ProxyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	return result, err
 }
 
-func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, reconcileOutcome, error) {
+func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ctrl.Result, _ reconcileOutcome, resultErr error) {
 	logger := log.FromContext(ctx)
 
 	var proxy praxisv1alpha1.Proxy
@@ -119,6 +119,16 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		}
 		return ctrl.Result{}, "", err
 	}
+	if err := r.withdrawServiceAccountTokens(ctx, &proxy); err != nil {
+		return ctrl.Result{}, "", err
+	}
+	readyPublished := false
+	blockedCondition := ""
+	defer func() {
+		if !readyPublished {
+			resultErr = errors.Join(resultErr, r.refreshBlockedReadyStatus(ctx, &proxy, blockedCondition))
+		}
+	}()
 	patch := client.MergeFrom(proxy.DeepCopy())
 
 	logger.V(1).Info("reconciling proxy", "name", req.Name, "namespace", req.Namespace)
@@ -126,19 +136,7 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	proxy.Status.ObservedGeneration = proxy.Generation
 
 	if validationErrs := validateProxySpec(&proxy.Spec); len(validationErrs) > 0 {
-		message := joinValidationErrors(validationErrs)
-		for _, conditionType := range []string{
-			praxisv1alpha1.ConditionTypeAccepted, praxisv1alpha1.ConditionTypeResolvedRefs,
-			praxisv1alpha1.ConditionTypeProgrammed, praxisv1alpha1.ConditionTypeReady,
-		} {
-			apimeta.SetStatusCondition(&proxy.Status.Conditions, metav1.Condition{
-				Type:               conditionType,
-				Status:             metav1.ConditionFalse,
-				Reason:             "ValidationError",
-				Message:            message,
-				ObservedGeneration: proxy.Generation,
-			})
-		}
+		setProxyValidationConditions(&proxy, joinValidationErrors(validationErrs))
 		if err := r.Status().Patch(ctx, &proxy, patch); err != nil {
 			return ctrl.Result{}, "", err
 		}
@@ -186,6 +184,7 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		if patchErr := r.Status().Patch(ctx, &proxy, patch); patchErr != nil {
 			return ctrl.Result{}, "", patchErr
 		}
+		blockedCondition = praxisv1alpha1.ConditionTypeAccepted
 		return ctrl.Result{}, outcomeRenderError, nil
 	}
 
@@ -213,6 +212,7 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		if patchErr := r.Status().Patch(ctx, &proxy, patch); patchErr != nil {
 			return ctrl.Result{}, "", patchErr
 		}
+		blockedCondition = praxisv1alpha1.ConditionTypeResolvedRefs
 		return ctrl.Result{RequeueAfter: unresolvedRefRequeueInterval}, outcomeUnresolvedRefs, nil
 	}
 
@@ -232,6 +232,9 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	// pair, preserving the running configuration and its PublishedRevision.
 	if err := validateConfigMapSizes(configData, rendered.PolicyDocuments); err != nil {
 		outcome, patchErr := r.reportConfigMapSizeFailure(ctx, &proxy, patch, err.Error())
+		if patchErr == nil {
+			blockedCondition = praxisv1alpha1.ConditionTypeProgrammed
+		}
 		return ctrl.Result{}, outcome, patchErr
 	}
 
@@ -256,6 +259,7 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		if patchErr := r.Status().Patch(ctx, &proxy, patch); patchErr != nil {
 			return ctrl.Result{}, "", patchErr
 		}
+		blockedCondition = praxisv1alpha1.ConditionTypeProgrammed
 		return ctrl.Result{}, outcomeServiceFamilyConflict, nil
 	}
 
@@ -341,6 +345,7 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	if err := r.Status().Patch(ctx, &proxy, patch); err != nil {
 		return ctrl.Result{}, "", err
 	}
+	readyPublished = true
 
 	// ProgrammedBy bookkeeping follows the proxy's own status: the
 	// publication it records is already persisted, so a failure here
@@ -351,6 +356,21 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 
 	result, outcome := publicationResult(rendered.MissingTokenProjections.Total > 0, pendingPrune)
 	return result, outcome, nil
+}
+
+func setProxyValidationConditions(proxy *praxisv1alpha1.Proxy, message string) {
+	for _, conditionType := range []string{
+		praxisv1alpha1.ConditionTypeAccepted, praxisv1alpha1.ConditionTypeResolvedRefs,
+		praxisv1alpha1.ConditionTypeProgrammed, praxisv1alpha1.ConditionTypeReady,
+	} {
+		apimeta.SetStatusCondition(&proxy.Status.Conditions, metav1.Condition{
+			Type:               conditionType,
+			Status:             metav1.ConditionFalse,
+			Reason:             "ValidationError",
+			Message:            message,
+			ObservedGeneration: proxy.Generation,
+		})
+	}
 }
 
 func publicationResult(missingTokens, pendingPrune bool) (ctrl.Result, reconcileOutcome) {
@@ -1408,6 +1428,69 @@ func (r *ProxyReconciler) updateReadyStatus(ctx context.Context, proxy *praxisv1
 		if !apierrors.IsNotFound(err) {
 			return fmt.Errorf("get deployment: %w", err)
 		}
+		return setDeploymentReadyStatus(proxy, nil)
+	}
+	return setDeploymentReadyStatus(proxy, &deploy)
+}
+
+// refreshBlockedReadyStatus observes the workload even when publication stops
+// early. Read the persisted Proxy so this patch preserves the failure status.
+func (r *ProxyReconciler) refreshBlockedReadyStatus(ctx context.Context, reconciled *praxisv1alpha1.Proxy, blockedCondition string) error {
+	var proxy praxisv1alpha1.Proxy
+	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(reconciled), &proxy); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if proxy.UID != reconciled.UID {
+		return nil
+	}
+	var deploy appsv1.Deployment
+	err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(&proxy), &deploy)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("get deployment for blocked readiness: %w", err)
+	}
+	var observed *appsv1.Deployment
+	if err == nil {
+		owner := metav1.GetControllerOf(&deploy)
+		if owner == nil || owner.APIVersion != praxisv1alpha1.GroupVersion.String() || owner.Kind != "Proxy" || owner.Name != proxy.Name || owner.UID != proxy.UID || proxy.UID == "" {
+			return nil
+		}
+		observed = &deploy
+	}
+	err = nil
+	before := proxy.DeepCopy()
+	// Validation owns all four conditions, but the replica count remains an
+	// independent observation even when the spec cannot be rendered.
+	if len(validateProxySpec(&proxy.Spec)) > 0 {
+		proxy.Status.ServingReplicas = 0
+		if observed != nil {
+			proxy.Status.ServingReplicas = observed.Status.ReadyReplicas
+		}
+	} else {
+		err = setDeploymentReadyStatus(&proxy, observed)
+		ready := apimeta.FindStatusCondition(proxy.Status.Conditions, praxisv1alpha1.ConditionTypeReady)
+		// A False condition can describe nonblocking diagnostics. Only the
+		// reconcile path that persisted an actual blocker supplies its type.
+		// Recompute from the base observation so context cannot accumulate or
+		// survive recovery, and do not attribute a prior generation's blocker.
+		blocked := apimeta.FindStatusCondition(proxy.Status.Conditions, blockedCondition)
+		if err == nil && ready != nil && proxy.Generation == reconciled.Generation && blocked != nil && blocked.Status == metav1.ConditionFalse && blocked.ObservedGeneration == proxy.Generation {
+			ready.Message += fmt.Sprintf(". Configuration publication is blocked by %s=False (%s); ", blocked.Type, blocked.Reason)
+			if ready.Status == metav1.ConditionTrue {
+				ready.Message += "the ready workload matches the requested startup settings, which does not confirm the latest filter configuration is active"
+			} else {
+				ready.Message += "resolve the publication failure before further workload changes can be applied"
+			}
+		}
+	}
+	if !apiequality.Semantic.DeepEqual(before.Status, proxy.Status) {
+		patchErr := r.Status().Patch(ctx, &proxy, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+		err = errors.Join(err, patchErr)
+	}
+	return err
+}
+
+func setDeploymentReadyStatus(proxy *praxisv1alpha1.Proxy, deploy *appsv1.Deployment) error {
+	if deploy == nil {
 		proxy.Status.ServingReplicas = 0
 		apimeta.SetStatusCondition(&proxy.Status.Conditions, metav1.Condition{
 			Type:               praxisv1alpha1.ConditionTypeReady,
@@ -1426,6 +1509,13 @@ func (r *ProxyReconciler) updateReadyStatus(ctx context.Context, proxy *praxisv1
 	}
 	startupRevision, err := computeStartupRevision(&proxy.Spec)
 	if err != nil {
+		apimeta.SetStatusCondition(&proxy.Status.Conditions, metav1.Condition{
+			Type:               praxisv1alpha1.ConditionTypeReady,
+			Status:             metav1.ConditionFalse,
+			Reason:             "RollingOut",
+			Message:            "Cannot determine the desired startup revision",
+			ObservedGeneration: proxy.Generation,
+		})
 		return err
 	}
 	rolloutComplete := deploy.Spec.Replicas != nil && *deploy.Spec.Replicas == desired &&
@@ -1433,7 +1523,8 @@ func (r *ProxyReconciler) updateReadyStatus(ctx context.Context, proxy *praxisv1
 		deploy.Status.ObservedGeneration >= deploy.Generation &&
 		deploy.Status.UpdatedReplicas == desired &&
 		deploy.Status.ReadyReplicas == desired &&
-		deploy.Status.UnavailableReplicas == 0
+		deploy.Status.UnavailableReplicas == 0 &&
+		hasDesiredTokenProjections(deploy, &proxy.Spec)
 
 	switch {
 	case rolloutComplete:
@@ -1462,6 +1553,41 @@ func (r *ProxyReconciler) updateReadyStatus(ctx context.Context, proxy *praxisv1
 		})
 	}
 	return nil
+}
+
+// Withdrawal can remove a projection without changing the startup annotation.
+// A restored declaration is ready only once its volume and mount exist again.
+func hasDesiredTokenProjections(deploy *appsv1.Deployment, spec *praxisv1alpha1.ProxySpec) bool {
+	tokens, err := planServiceAccountTokens(spec.ServiceAccountTokens)
+	if err != nil {
+		return false
+	}
+	if len(tokens) == 0 {
+		return true
+	}
+	volumes := make(map[string]corev1.Volume, len(deploy.Spec.Template.Spec.Volumes))
+	for _, volume := range deploy.Spec.Template.Spec.Volumes {
+		volumes[volume.Name] = volume
+	}
+	mounts := make(map[string][]corev1.VolumeMount)
+	for _, container := range deploy.Spec.Template.Spec.Containers {
+		if container.Name == containerName {
+			for _, mount := range container.VolumeMounts {
+				mounts[mount.Name] = append(mounts[mount.Name], mount)
+			}
+			break
+		}
+	}
+	for _, token := range tokens {
+		volume, hasVolume := volumes[token.Volume.Name]
+		hasMount := slices.ContainsFunc(mounts[token.Mount.Name], func(mount corev1.VolumeMount) bool {
+			return apiequality.Semantic.DeepEqual(mount, token.Mount)
+		})
+		if !hasVolume || !hasMount || !apiequality.Semantic.DeepEqual(volume, token.Volume) {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *ProxyReconciler) SetupWithManager(mgr ctrl.Manager) error {
