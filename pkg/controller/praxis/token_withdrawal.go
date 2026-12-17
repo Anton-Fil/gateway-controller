@@ -13,9 +13,17 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
+
+type withdrawalError struct {
+	err          error
+	read         bool
+	unsafeStatus bool
+}
+
+func (e *withdrawalError) Error() string { return e.err.Error() }
+func (e *withdrawalError) Unwrap() error { return e.err }
 
 // withdrawServiceAccountTokens removes obsolete dedicated projections even when
 // later validation or publication fails. It never creates or adds to a workload.
@@ -25,10 +33,9 @@ func (r *ProxyReconciler) withdrawServiceAccountTokens(ctx context.Context, prox
 		if apierrors.IsNotFound(err) {
 			return nil
 		}
-		return fmt.Errorf("read deployment for token withdrawal: %w", err)
+		return &withdrawalError{err: fmt.Errorf("read deployment for token withdrawal: %w", err), read: true}
 	}
-	owner := metav1.GetControllerOf(deployment)
-	if owner == nil || owner.APIVersion != praxisv1alpha1.GroupVersion.String() || owner.Kind != "Proxy" || owner.Name != proxy.Name || owner.UID != proxy.UID || proxy.UID == "" {
+	if !ownedByProxy(deployment, proxy) {
 		return nil
 	}
 	desired := make(map[string]struct{}, len(proxy.Spec.ServiceAccountTokens))
@@ -77,20 +84,25 @@ func (r *ProxyReconciler) withdrawServiceAccountTokens(ctx context.Context, prox
 	// A later Proxy edit can still race this cross-object operation.
 	var current praxisv1alpha1.Proxy
 	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(proxy), &current); err != nil {
-		return fmt.Errorf("read proxy for token withdrawal: %w", err)
+		return &withdrawalError{err: fmt.Errorf("read proxy for token withdrawal: %w", err), read: true, unsafeStatus: true}
 	}
 	if current.UID != proxy.UID || current.Generation != proxy.Generation {
-		return fmt.Errorf("proxy %s/%s changed during token withdrawal", proxy.Namespace, proxy.Name)
+		return &withdrawalError{err: fmt.Errorf("proxy %s/%s changed during token withdrawal", proxy.Namespace, proxy.Name), unsafeStatus: true}
 	}
-	if err := r.Patch(ctx, deployment, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
-		return fmt.Errorf("withdraw token projections: %w", err)
+	if err := r.Patch(ctx, deployment, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil && !apierrors.IsNotFound(err) {
+		return &withdrawalError{err: fmt.Errorf("withdraw token projections: %w", err)}
 	}
 	return nil
 }
 
 func dedicatedTokenVolume(volume corev1.Volume) bool {
-	if !strings.HasPrefix(volume.Name, "sat-") || volume.Projected == nil || len(volume.Projected.Sources) != 1 {
+	if !strings.HasPrefix(volume.Name, "sat-") || len(volume.Name) != len("sat-")+32 || volume.Projected == nil || len(volume.Projected.Sources) != 1 {
 		return false
+	}
+	for _, c := range volume.Name[len("sat-"):] {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
 	}
 	source := volume.VolumeSource.DeepCopy()
 	source.Projected = nil
