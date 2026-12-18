@@ -282,10 +282,10 @@ GINKGO ?= $(LOCALBIN)/ginkgo
 
 ## Tool Versions
 CONTROLLER_TOOLS_VERSION ?= v0.23.0
-GOLANGCI_LINT_VERSION ?= v2.15.0
-KUSTOMIZE_VERSION ?= v5.8.1
+GOLANGCI_LINT_VERSION ?= v2.16.0
+KUSTOMIZE_VERSION ?= v5.8.2
 ACTIONLINT_VERSION ?= v1.7.12
-SHELLCHECK_VERSION ?= v0.11.0
+SHELLCHECK_VERSION ?= v0.12.0
 KIND_VERSION ?= v0.33.0
 # Resolved from go.mod so ginkgo version matches the test suite
 GINKGO_VERSION ?= $(call gomodver,github.com/onsi/ginkgo/v2)
@@ -298,6 +298,11 @@ define gomodver
 $(shell go list -m -f '{{if .Replace}}{{.Replace.Version}}{{else}}{{.Version}}{{end}}' $(1) 2>/dev/null)
 endef
 
+# Recheck managed tools when their pins change, even if the symlink already exists.
+.PHONY: $(filter $(LOCALBIN)/kustomize,$(KUSTOMIZE))
+.PHONY: $(filter $(LOCALBIN)/golangci-lint,$(GOLANGCI_LINT))
+.PHONY: $(filter $(LOCALBIN)/shellcheck,$(SHELLCHECK))
+
 .PHONY: kustomize
 kustomize: $(KUSTOMIZE) ## Install kustomize.
 $(KUSTOMIZE): | $(LOCALBIN)
@@ -308,8 +313,12 @@ $(KUSTOMIZE): | $(LOCALBIN)
 .PHONY: shellcheck
 shellcheck: $(SHELLCHECK) ## Install shellcheck.
 $(SHELLCHECK): | $(LOCALBIN)
-	rm -f $@*; \
-	set -e ;\
+	@set -e; \
+	if [ -f "$@-$(SHELLCHECK_VERSION)" ]; then \
+		ln -sf "$@-$(SHELLCHECK_VERSION)" "$@"; \
+		exit 0; \
+	fi; \
+	rm -f "$@"; \
 	os="$$(uname -s | tr '[:upper:]' '[:lower:]')" ;\
 	arch="$$(uname -m)"; [ "$$arch" = "arm64" ] && arch=aarch64 ;\
 	echo "Downloading shellcheck $(SHELLCHECK_VERSION) ($$os.$$arch)" ;\
